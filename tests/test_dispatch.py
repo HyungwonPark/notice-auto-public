@@ -38,6 +38,7 @@ class FakeSens:
     def __init__(self):
         self.sent, self.fail, self.status, self.listed, self.bodies, self.n = [], [], {}, [], {}, 0
         self.lookups, self.lookup_fail = [], []
+        self.recipients = {}  # request id -> [{"type", "status"}], as SENS lists a mail's recipients
 
     def send(self, payload):
         if self.fail:
@@ -61,7 +62,7 @@ class FakeSens:
         rid = path.split("/requests/")[1].split("/")[0]
         if path.endswith("/mails"):
             return {"mails": [{"mailId": "M1"}]}
-        return {"body": self.bodies.get(rid)}
+        return {"body": self.bodies.get(rid), "recipients": self.recipients.get(rid, [])}
 
 
 @pytest.fixture
@@ -280,6 +281,24 @@ def test_senss_own_failure_after_acceptance_is_not_retried(fake):
     dispatch.run(LIVE, fake, now=later(6))
     a.refresh_from_db(), b.refresh_from_db()
     assert a.status == "send_failed" and "SENS could not deliver" in a.review_reasons
+    assert b.status == "sent_copy_candidate" and "some recipients failed (SENS)" in b.review_reasons
+    assert dispatch.run(LIVE, fake, now=later(30))["live accepted"] == 0 and len(fake.sent) == 2
+
+
+def test_a_customer_reached_with_only_the_in_house_copy_failed_is_sent(fake):
+    """2026-12-11: TO and CC delivered, the in-house BCC refused ('domain does not exist'): sent, not 확인 필요.
+    A customer address that failed still goes to a person."""
+    switch_on()
+    a, b = prepared(), prepared("b@example.invalid", "k2")
+    dispatch.run(LIVE, fake)
+    fake.status.update({"R1": "PARTIAL_FAILED", "R2": "PARTIAL_FAILED"})
+    fake.recipients["R1"] = [{"type": "TO", "status": "COMPLETED"}, {"type": "CC", "status": "COMPLETED"},
+                             {"type": "BCC", "status": "FAILED"}]
+    fake.recipients["R2"] = [{"type": "TO", "status": "FAILED"}, {"type": "BCC", "status": "COMPLETED"}]
+    dispatch.run(LIVE, fake, now=later(6))
+    a.refresh_from_db(), b.refresh_from_db()
+    assert a.status == "sent_copy_confirmed" and not a.review_reasons
+    assert a.dispatches.get().state == "partial" and "고객에게는 전달" in a.dispatches.get().error
     assert b.status == "sent_copy_candidate" and "some recipients failed (SENS)" in b.review_reasons
     assert dispatch.run(LIVE, fake, now=later(30))["live accepted"] == 0 and len(fake.sent) == 2
 
