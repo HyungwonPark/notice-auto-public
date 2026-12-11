@@ -32,6 +32,7 @@ never taken for a customer send (headers.NC24_PREFIXES must start the subject), 
 alone; rule 6 still looks up the real recipients, so a held notice shows what live would have done."""
 import fcntl
 import hashlib
+from urllib.parse import quote
 import os
 from collections import Counter
 from contextlib import contextmanager
@@ -326,11 +327,35 @@ def _body_of(client: Client, request_id: str) -> str | None:
     return client._call("GET", f"{base}/{mails[0]['mailId']}").get("body")
 
 
-def _settle(d: Dispatch, status: str) -> str:
-    """Rule 5: SENS's final word on an accepted mail."""
+def _failed_types(client: Client, request_id: str) -> set[str] | None:
+    """The recipient types (TO, CC, BCC) SENS could not deliver to, or None when SENS does not say."""
+    try:
+        base = f"{client.base}/{quote(request_id, safe='')}/mails"
+        failed, seen = set(), False
+        for mail in client._call("GET", base).get("mails") or []:
+            for r in client._call("GET", f"{base}/{mail['mailId']}").get("recipients") or []:
+                seen = True
+                if r.get("status") != SENT_DONE:
+                    failed.add(str(r.get("type", "")).upper())
+        return failed if seen else None
+    except Exception:  # a lookup error leaves the mail to a person, as before
+        return None
+
+
+def _settle(d: Dispatch, status: str, client: Client | None = None) -> str:
+    """Rule 5: SENS's final word on an accepted mail. Partly failed with every customer (TO) reached and only
+    the in-house CC/BCC (SensConfig, never a customer's address) missed is sent (user, 2026-12-11: such a mail
+    went to 확인 필요 although the customer had it)."""
     n = d.notification
     live = d.mode == "live" and n.status == S.SEND_REQUESTED  # a matched copy may have moved it already
-    if status == SENT_DONE:
+    failed = _failed_types(client, d.request_id) if status == SENT_PARTIAL and client and d.request_id else None
+    if status == SENT_PARTIAL and failed and "TO" not in failed:
+        d.state, d.error = D.PARTIAL, "사내 참조/숨은참조 일부 전달 실패 (고객에게는 전달)"
+        if live:
+            n.status, n.match_basis = S.SENT_COPY_CONFIRMED, n.match_basis or "sens"
+            n.save()
+            _event(n, "SENS 발송 완료 (고객 전달, 사내 참조/숨은참조 일부 전달 실패)")
+    elif status == SENT_DONE:
         d.state = D.DONE
         if live:
             n.status, n.match_basis = S.SENT_COPY_CONFIRMED, n.match_basis or "sens"
@@ -366,7 +391,7 @@ def resolve(cfg: SensConfig, client: Client, now=None) -> Counter:
             elif d.request_id:
                 status = client.request_status(d.request_id).get("status", "")
                 if status == SENT_DONE or status == SENT_PARTIAL or status in SENT_FAILED:
-                    counts[_settle(d, status)] += 1
+                    counts[_settle(d, status, client)] += 1
         except SensError as exc:
             counts["check failed"] += 1
             if exc.kind == "global":
